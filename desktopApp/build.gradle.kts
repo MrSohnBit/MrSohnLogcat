@@ -23,7 +23,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "MrSohn Logcat"
-            packageVersion = "1.0.12"
+            packageVersion = "1.0.13"
             vendor = "MrSohn"
             copyright = "Copyright 2024 MrSohn"
 
