@@ -43,6 +43,7 @@ import com.mrsohn.mrsohnlogcat.component.LabelTitle
 import com.mrsohn.mrsohnlogcat.component.LogEntryRow
 import com.mrsohn.mrsohnlogcat.component.LogDetailDialog
 import com.mrsohn.mrsohnlogcat.component.LogHistoryDialog
+import com.mrsohn.mrsohnlogcat.component.tagColor
 import com.mrsohn.mrsohnlogcat.data.DeviceInfo
 import com.mrsohn.mrsohnlogcat.data.LogEntry
 import com.mrsohn.mrsohnlogcat.data.LogLevel
@@ -286,7 +287,7 @@ fun LogcatScreen(
             }
             if (showTag) {
                 val s = length; append("${entry.tag.padEnd(35)} ")
-                addStyle(SpanStyle(color = Color(0xFFF06292)), s, length)
+                addStyle(SpanStyle(color = tagColor(entry.tag, isDark)), s, length)
             }
             if (showLevel) {
                 val s = length; append("${entry.level.name.first()} ")

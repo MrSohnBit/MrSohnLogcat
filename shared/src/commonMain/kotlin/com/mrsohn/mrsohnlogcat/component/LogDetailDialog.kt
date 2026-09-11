@@ -43,10 +43,14 @@ fun LogDetailDialog(
     onDismiss: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
-    
+
+    val isDark = !MaterialTheme.colorScheme.surface.let {
+        (it.red * 0.299 + it.green * 0.587 + it.blue * 0.114) > 0.5
+    }
+
     // Initial content generation based on entries and visible fields
-    val initialAnnotatedText = remember(entries, showTimestamp, showPid, showTid, showLevel, showTag, showPackage) {
-        generateLogAnnotatedString(entries, showTimestamp, showPid, showTid, showLevel, showTag, showPackage)
+    val initialAnnotatedText = remember(entries, showTimestamp, showPid, showTid, showLevel, showTag, showPackage, isDark) {
+        generateLogAnnotatedString(entries, showTimestamp, showPid, showTid, showLevel, showTag, showPackage, isDark)
     }
 
     var textFieldValue by remember { 
@@ -60,10 +64,6 @@ fun LogDetailDialog(
     // Auto-scroll to bottom on start
     LaunchedEffect(Unit) {
         scrollState.scrollTo(scrollState.maxValue)
-    }
-
-    val isDark = !MaterialTheme.colorScheme.surface.let {
-        (it.red * 0.299 + it.green * 0.587 + it.blue * 0.114) > 0.5
     }
 
     AlertDialog(
@@ -171,7 +171,8 @@ private fun generateLogAnnotatedString(
     showTid: Boolean,
     showLevel: Boolean,
     showTag: Boolean,
-    showPackage: Boolean
+    showPackage: Boolean,
+    isDark: Boolean
 ): AnnotatedString = buildAnnotatedString {
     entries.forEachIndexed { index, entry ->
         val levelColor = when (entry.level) {
@@ -206,7 +207,7 @@ private fun generateLogAnnotatedString(
         if (showTag) {
             val start = length
             append("${entry.tag.padEnd(35)} ")
-            addStyle(SpanStyle(color = Color(0xFFF06292)), start, length)
+            addStyle(SpanStyle(color = tagColor(entry.tag, isDark)), start, length)
         }
 
         if (showLevel) {
