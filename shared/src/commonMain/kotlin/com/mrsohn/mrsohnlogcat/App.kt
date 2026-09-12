@@ -48,6 +48,7 @@ import com.mrsohn.mrsohnlogcat.data.DeviceInfo
 import com.mrsohn.mrsohnlogcat.data.LogEntry
 import com.mrsohn.mrsohnlogcat.data.LogLevel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -238,6 +239,8 @@ fun LogcatScreen(
     var isMousePressed by remember { mutableStateOf(false) } 
     var isShiftPressed by remember { mutableStateOf(false) }
     var lastInteractionTime by remember { mutableStateOf(0L) }
+    // Target speed of the edge auto-scroll, px/second. Negative scrolls up, 0 is off.
+    var edgeScrollVelocity by remember { mutableStateOf(0f) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var currentSearchMatchIndex by remember { mutableStateOf(-1) }
@@ -431,6 +434,25 @@ fun LogcatScreen(
                 delay(2000.milliseconds)
             }
         } else targetPids = emptySet()
+    }
+
+    // Runs the edge auto-scroll off the frame clock, so the configured px/second is what you get
+    // no matter how often the mouse reports a position. Idles while no drag is at an edge.
+    LaunchedEffect(listState) {
+        while (true) {
+            snapshotFlow { edgeScrollVelocity }.first { it != 0f }
+            var lastFrameNanos = withFrameNanos { it }
+            while (true) {
+                val velocity = edgeScrollVelocity
+                if (velocity == 0f) break
+                val seconds = withFrameNanos { frameNanos ->
+                    val elapsed = (frameNanos - lastFrameNanos) / 1_000_000_000f
+                    lastFrameNanos = frameNanos
+                    elapsed.coerceIn(0f, 0.05f) // a stalled frame must not teleport the list
+                }
+                listState.scrollBy(velocity * seconds)
+            }
+        }
     }
 
     // Catches up once the user goes idle / leaves notepad mode, even if no new log arrives.
@@ -643,14 +665,23 @@ fun LogcatScreen(
                                 lastInteractionTime = java.lang.System.currentTimeMillis()
                             }
                             isMousePressed = primaryPressed
-                            if (event.changes.isNotEmpty()) {
-                                val position = event.changes.first().position
+                            // Drag a selection to the top or bottom edge and the list keeps
+                            // scrolling. Only the target speed is set here - the frame loop does
+                            // the scrolling, so the speed no longer depends on how often the
+                            // mouse happens to report a position.
+                            val dragPosition = event.changes.firstOrNull()?.position
+                            edgeScrollVelocity = if (primaryPressed && !isNotepadMode && dragPosition != null) {
+                                val zone = EDGE_SCROLL_ZONE.toPx()
                                 val viewHeight = size.height.toFloat()
-                                if (event.buttons.isPrimaryPressed && !isNotepadMode) {
-                                    if (position.y > viewHeight - 50) scope.launch { listState.scrollBy(150f) }
-                                    else if (position.y < 50 && position.y > 0) scope.launch { listState.scrollBy(-150f) }
+                                val belowBottom = dragPosition.y - (viewHeight - zone)
+                                val aboveTop = zone - dragPosition.y
+                                when {
+                                    // Past the edge entirely (y outside the box) pins to full speed.
+                                    belowBottom > 0f -> edgeScrollSpeed(belowBottom / zone)
+                                    aboveTop > 0f -> -edgeScrollSpeed(aboveTop / zone)
+                                    else -> 0f
                                 }
-                            }
+                            } else 0f
                         }
                     }
                 }
@@ -858,4 +889,18 @@ fun LogcatScreen(
             onDismiss = { selectedDetailLog = null }
         )
     }
+}
+
+/** How far from the top/bottom edge a drag starts pulling the log list along. */
+private val EDGE_SCROLL_ZONE = 48.dp
+private const val EDGE_SCROLL_MIN_SPEED = 200f  // px/s at the inner boundary of the zone
+private const val EDGE_SCROLL_MAX_SPEED = 2500f // px/s at the edge and beyond
+
+/**
+ * Ramps auto-scroll speed by how deep into the edge zone the drag is. Squared so the slow end is
+ * wide enough to place a selection boundary precisely, while the very edge still travels fast.
+ */
+private fun edgeScrollSpeed(depth: Float): Float {
+    val t = depth.coerceIn(0f, 1f)
+    return EDGE_SCROLL_MIN_SPEED + (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MIN_SPEED) * t * t
 }
