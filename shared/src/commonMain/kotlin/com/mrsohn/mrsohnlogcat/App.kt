@@ -2,6 +2,7 @@ package com.mrsohn.mrsohnlogcat
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -233,6 +234,7 @@ fun LogcatScreen(
     var selectedDetailLog by remember { mutableStateOf<List<LogEntry>?>(null) }
     
     val searchFocusRequester = remember { FocusRequester() }
+    val listFocusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     
     var autoScroll by remember { mutableStateOf(true) }
@@ -455,6 +457,12 @@ fun LogcatScreen(
         }
     }
 
+    // Key events are only routed while something has focus, so nothing in the window responded to
+    // Cmd+F, Escape or the search arrows until a text field had been clicked. Parking focus on the
+    // log area at startup fixes that. It is deliberately not re-requested on click: SelectionContainer
+    // takes focus when a text selection starts and needs to keep it for its own copy shortcut.
+    LaunchedEffect(Unit) { runCatching { listFocusRequester.requestFocus() } }
+
     // Catches up once the user goes idle / leaves notepad mode, even if no new log arrives.
     LaunchedEffect(Unit) {
         while (true) {
@@ -649,7 +657,10 @@ fun LogcatScreen(
 
             // --- Main Area ---
             Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().pointerInput(Unit) {
+                modifier = Modifier.weight(1f).fillMaxWidth()
+                    .focusRequester(listFocusRequester)
+                    .focusable()
+                    .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
