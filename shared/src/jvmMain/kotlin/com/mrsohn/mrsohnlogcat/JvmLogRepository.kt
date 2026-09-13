@@ -26,9 +26,26 @@ class JvmLogRepository(private val adbPath: String) : LogRepository {
     private var process: Process? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val pidToPackage = ConcurrentHashMap<Int, String>()
-    private val lastId = AtomicLong(0)
+
+    // Serial of the device the UI is currently looking at. `adb shell` fails outright with
+    // "more than one device/emulator" when several are attached, so every shell-out must target it.
+    @Volatile
+    private var activeSerial: String? = null
 
     private val actualAdb = if (adbPath.isBlank()) "adb" else adbPath
+
+    private fun useSerial(serial: String?) {
+        if (serial != activeSerial) {
+            activeSerial = serial
+            pidToPackage.clear() // pids belong to the previous device
+        }
+    }
+
+    private fun adbCommand(vararg args: String): List<String> = buildList {
+        add(actualAdb)
+        activeSerial?.let { addAll(listOf("-s", it)) }
+        addAll(args)
+    }
 
     init {
         scope.launch {
@@ -43,7 +60,7 @@ class JvmLogRepository(private val adbPath: String) : LogRepository {
         var proc: Process? = null
         try {
             withTimeout(5000.milliseconds) {
-                proc = ProcessBuilder(actualAdb, "shell", "ps", "-A", "-o", "PID,NAME").apply {
+                proc = ProcessBuilder(adbCommand("shell", "ps", "-A", "-o", "PID,NAME")).apply {
                     redirectErrorStream(true)
                 }.start()
                 
@@ -71,6 +88,7 @@ class JvmLogRepository(private val adbPath: String) : LogRepository {
     }
 
     override fun getLogs(deviceSerial: String?, packageName: String?, onlyNew: Boolean): Flow<LogEntry> = callbackFlow {
+        useSerial(deviceSerial)
         val commands = mutableListOf(actualAdb)
         if (deviceSerial != null) {
             commands.addAll(listOf("-s", deviceSerial))
@@ -134,7 +152,8 @@ class JvmLogRepository(private val adbPath: String) : LogRepository {
 
     override suspend fun getPidsForPackage(packageName: String, deviceSerial: String?): List<Int> = withContext(Dispatchers.IO) {
         if (packageName.isBlank()) return@withContext emptyList()
-        
+        useSerial(deviceSerial)
+        if (pidToPackage.isEmpty()) updatePidMap() // don't wait up to 5s for the next poll
         pidToPackage.filter { (pid, name) ->
             name.startsWith(packageName, ignoreCase = true)
         }.keys.toList()
@@ -266,7 +285,15 @@ class JvmLogRepository(private val adbPath: String) : LogRepository {
         }
     }
 
-    private fun parseLogLine(line: String): LogEntry? {
+    private companion object {
+        // Process-wide: the repository is recreated whenever the adb path changes, and a
+        // per-instance counter would restart at 0 and hand out ids that are still in use as
+        // LazyColumn keys. Monotonic ids are also what the filter pass relies on to tell
+        // "arrived while filtering" entries apart from ones it already processed.
+        val lastId = AtomicLong(0)
+    }
+
+    internal fun parseLogLine(line: String): LogEntry? {
         // 1. Standard threadtime format
         val threadtimeRegex = """(\d{2}-\d{2}\s\d{2}:\d{2}:\d{2}\.\d{3})\s+(\d+)\s+(\d+)\s+([VDIWEF])\s+(.*?):\s(.*)""".toRegex()
         val ttMatch = threadtimeRegex.find(line)

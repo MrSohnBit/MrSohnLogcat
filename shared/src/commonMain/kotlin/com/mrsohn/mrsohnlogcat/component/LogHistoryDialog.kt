@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Locale
 
 @Composable
 fun LogHistoryDialog(
@@ -28,7 +29,7 @@ fun LogHistoryDialog(
     var files by remember { mutableStateOf(getLogFiles(logDir)) }
     var fileToRename by remember { mutableStateOf<File?>(null) }
     var newFileName by remember { mutableStateOf("") }
-    val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss") }
+    val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -2,6 +2,7 @@ package com.mrsohn.mrsohnlogcat
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,6 +23,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
@@ -42,13 +44,16 @@ import com.mrsohn.mrsohnlogcat.component.LabelTitle
 import com.mrsohn.mrsohnlogcat.component.LogEntryRow
 import com.mrsohn.mrsohnlogcat.component.LogDetailDialog
 import com.mrsohn.mrsohnlogcat.component.LogHistoryDialog
+import com.mrsohn.mrsohnlogcat.component.tagColor
 import com.mrsohn.mrsohnlogcat.data.DeviceInfo
 import com.mrsohn.mrsohnlogcat.data.LogEntry
 import com.mrsohn.mrsohnlogcat.data.LogLevel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
@@ -180,8 +185,16 @@ fun LogcatScreen(
     val settings = remember { getSettingsRepository() }
     
     // Data Storage
-    val allLogs = remember { mutableListOf<LogEntry>() }
-    var displayLogs by remember { mutableStateOf<List<LogEntry>>(emptyList()) }
+    // Snapshot lists: size changes are observed by composition (log counter, LazyColumn),
+    // and appending no longer copies the whole list. All mutations happen on the main thread.
+    val allLogs = remember { mutableStateListOf<LogEntry>() }
+    val displayLogs = remember { mutableStateListOf<LogEntry>() }
+    // Entries that passed the filter but could not be pushed to displayLogs yet
+    // (user is interacting with the list, or notepad mode is active). Never dropped silently.
+    val pendingDisplayLogs = remember { mutableListOf<LogEntry>() }
+    // Bumped on every buffer reset (device switch, adb path change, Clear). A filter pass that
+    // started before the reset must not write its now-stale result back into displayLogs.
+    var logGeneration by remember { mutableStateOf(0) }
     
     // UI Mode
     var isNotepadMode by remember { mutableStateOf(false) }
@@ -221,13 +234,15 @@ fun LogcatScreen(
     var selectedDetailLog by remember { mutableStateOf<List<LogEntry>?>(null) }
     
     val searchFocusRequester = remember { FocusRequester() }
+    val listFocusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
-    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
     
     var autoScroll by remember { mutableStateOf(true) }
     var isMousePressed by remember { mutableStateOf(false) } 
     var isShiftPressed by remember { mutableStateOf(false) }
     var lastInteractionTime by remember { mutableStateOf(0L) }
+    // Target speed of the edge auto-scroll, px/second. Negative scrolls up, 0 is off.
+    var edgeScrollVelocity by remember { mutableStateOf(0f) }
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var currentSearchMatchIndex by remember { mutableStateOf(-1) }
@@ -277,7 +292,7 @@ fun LogcatScreen(
             }
             if (showTag) {
                 val s = length; append("${entry.tag.padEnd(35)} ")
-                addStyle(SpanStyle(color = Color(0xFFF06292)), s, length)
+                addStyle(SpanStyle(color = tagColor(entry.tag, isDark)), s, length)
             }
             if (showLevel) {
                 val s = length; append("${entry.level.name.first()} ")
@@ -310,6 +325,7 @@ fun LogcatScreen(
 
     // --- Persistence Effects ---
     LaunchedEffect(filterText, tagFilter, packageFilter, includeMessageText, isRegex, selectedDeviceSerial, excludedTags) {
+        delay(400.milliseconds) // these change on every keystroke
         settings.setString("filterText", filterText); settings.setString("tagFilter", tagFilter); settings.setString("packageFilter", packageFilter); settings.setString("includeText", includeMessageText); settings.setBoolean("isRegex", isRegex); settings.setString("selectedDevice", selectedDeviceSerial); settings.setString("excludedTags", excludedTags.joinToString("|"))
     }
     LaunchedEffect(savedPackages, savedTags, savedFilters, savedSearches) {
@@ -321,50 +337,93 @@ fun LogcatScreen(
     LaunchedEffect(selectedLevels) { LogLevel.entries.forEach { settings.setBoolean("level_${it.name}", selectedLevels.contains(it)) } }
 
     // --- Filter logic ---
-    LaunchedEffect(tagFilter, packageFilter, includeMessageText, selectedLevels, excludedTags, targetPids) {
+    LaunchedEffect(tagFilter, packageFilter, includeMessageText, selectedLevels, excludedTags, targetPids, logGeneration) {
+        val generation = logGeneration
         val snapshot = allLogs.toList()
         withContext(Dispatchers.Default) {
             val filtered = snapshot.filter { shouldShowEntry(it) }
-            withContext(Dispatchers.Main) { displayLogs = filtered }
+            withContext(Dispatchers.Main) {
+                // The buffers were reset while we filtered off-thread, so `filtered` holds entries
+                // from a stream that is gone. Writing it back would resurrect them - and their ids
+                // can collide with the new stream's, which LazyColumn rejects as duplicate keys.
+                // The generation is an effect key, so a fresh pass is already on its way.
+                if (generation != logGeneration) return@withContext
+                // Entries that arrived while the (off-thread) filtering ran are not in `snapshot`;
+                // re-check just that tail against the new filter so nothing is dropped. Ids are
+                // monotonic within a generation, so this tail is disjoint from `filtered`.
+                val lastFilteredId = snapshot.lastOrNull()?.id ?: Long.MIN_VALUE
+                val arrivedWhileFiltering = allLogs.asReversed().takeWhile { it.id > lastFilteredId }.reversed()
+                pendingDisplayLogs.clear()
+                displayLogs.clear()
+                displayLogs.addAll(filtered)
+                displayLogs.addAll(arrivedWhileFiltering.filter { shouldShowEntry(it) })
+            }
         }
     }
 
-    LaunchedEffect(Unit) { while (true) { devices = repository.getDevices(); if (selectedDeviceSerial.isEmpty() && devices.isNotEmpty()) selectedDeviceSerial = devices.first().serial; delay(3000) } }
+    LaunchedEffect(repository) { while (true) { devices = repository.getDevices(); if (selectedDeviceSerial.isEmpty() && devices.isNotEmpty()) selectedDeviceSerial = devices.first().serial; delay(3000) } }
+
+    fun canFlushDisplay(): Boolean {
+        if (isNotepadMode || isPaused) return false
+        val now = java.lang.System.currentTimeMillis()
+        return !isMousePressed && !isShiftPressed && (now - lastInteractionTime >= 3000)
+    }
+
+    // Must be called on the main thread.
+    fun resetLogBuffers() {
+        allLogs.clear()
+        pendingDisplayLogs.clear()
+        displayLogs.clear()
+        logGeneration++
+    }
+
+    // Must be called on the main thread.
+    fun flushPendingDisplayLogs() {
+        if (pendingDisplayLogs.isEmpty()) return
+        displayLogs.addAll(pendingDisplayLogs)
+        pendingDisplayLogs.clear()
+        if (displayLogs.size > 30000) displayLogs.subList(0, 2000).clear()
+    }
 
     // --- Log Collection Loop ---
-    var restartTrigger by remember { mutableStateOf(0) }
-    LaunchedEffect(repository, selectedDeviceSerial, restartTrigger) {
+    LaunchedEffect(repository, selectedDeviceSerial) {
         withContext(Dispatchers.Default) {
-            allLogs.clear(); withContext(Dispatchers.Main) { displayLogs = emptyList() }
+            withContext(Dispatchers.Main) { resetLogBuffers() }
             var isFirstCollection = true
+            var lastStreamError: String? = null
             while (true) {
                 val incomingBuffer = mutableListOf<LogEntry>(); val displayBuffer = mutableListOf<LogEntry>()
                 var lastBatchTime = java.lang.System.currentTimeMillis()
                 try {
                     repository.getLogs(selectedDeviceSerial.ifEmpty { null }, onlyNew = !isFirstCollection).collect { entry ->
-                        if (!isPaused) {
-                            incomingBuffer.add(entry)
-                            if (shouldShowEntry(entry)) displayBuffer.add(entry)
-                            val now = java.lang.System.currentTimeMillis()
-                            if (now - lastBatchTime > 300 || incomingBuffer.size > 500) {
-                                val inBatch = incomingBuffer.toList(); val dispBatch = displayBuffer.toList()
-                                incomingBuffer.clear(); displayBuffer.clear()
-                                withContext(Dispatchers.Main) {
-                                    val nowTime = java.lang.System.currentTimeMillis()
-                                    val isUserActive = isMousePressed || isShiftPressed || (nowTime - lastInteractionTime < 3000)
-                                    allLogs.addAll(inBatch)
-                                    if (!isNotepadMode && !isUserActive) {
-                                        displayLogs = displayLogs + dispBatch
-                                        if (allLogs.size > 55000) allLogs.subList(0, 5000).clear()
-                                        if (displayLogs.size > 30000) displayLogs = displayLogs.drop(2000)
-                                    }
-                                }
-                                lastBatchTime = now
+                        lastStreamError = null
+                        incomingBuffer.add(entry)
+                        if (shouldShowEntry(entry)) displayBuffer.add(entry)
+                        val now = java.lang.System.currentTimeMillis()
+                        if (now - lastBatchTime > 300 || incomingBuffer.size > 500) {
+                            val inBatch = incomingBuffer.toList(); val dispBatch = displayBuffer.toList()
+                            incomingBuffer.clear(); displayBuffer.clear()
+                            withContext(Dispatchers.Main) {
+                                allLogs.addAll(inBatch)
+                                if (allLogs.size > 55000) allLogs.subList(0, 5000).clear()
+                                pendingDisplayLogs.addAll(dispBatch)
+                                if (pendingDisplayLogs.size > 30000) pendingDisplayLogs.subList(0, 2000).clear()
+                                if (canFlushDisplay()) flushPendingDisplayLogs()
                             }
+                            lastBatchTime = now
                         }
                         isFirstCollection = false
                     }
-                } catch (e: Exception) { }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Report once per distinct failure instead of every 2s retry.
+                    val message = e.message ?: e.toString()
+                    if (message != lastStreamError) {
+                        lastStreamError = message
+                        scope.launch { snackbarHostState.showSnackbar("Log stream error: $message") }
+                    }
+                }
                 delay(2000.milliseconds)
             }
         }
@@ -379,6 +438,39 @@ fun LogcatScreen(
         } else targetPids = emptySet()
     }
 
+    // Runs the edge auto-scroll off the frame clock, so the configured px/second is what you get
+    // no matter how often the mouse reports a position. Idles while no drag is at an edge.
+    LaunchedEffect(listState) {
+        while (true) {
+            snapshotFlow { edgeScrollVelocity }.first { it != 0f }
+            var lastFrameNanos = withFrameNanos { it }
+            while (true) {
+                val velocity = edgeScrollVelocity
+                if (velocity == 0f) break
+                val seconds = withFrameNanos { frameNanos ->
+                    val elapsed = (frameNanos - lastFrameNanos) / 1_000_000_000f
+                    lastFrameNanos = frameNanos
+                    elapsed.coerceIn(0f, 0.05f) // a stalled frame must not teleport the list
+                }
+                listState.scrollBy(velocity * seconds)
+            }
+        }
+    }
+
+    // Key events are only routed while something has focus, so nothing in the window responded to
+    // Cmd+F, Escape or the search arrows until a text field had been clicked. Parking focus on the
+    // log area at startup fixes that. It is deliberately not re-requested on click: SelectionContainer
+    // takes focus when a text selection starts and needs to keep it for its own copy shortcut.
+    LaunchedEffect(Unit) { runCatching { listFocusRequester.requestFocus() } }
+
+    // Catches up once the user goes idle / leaves notepad mode, even if no new log arrives.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(500.milliseconds)
+            if (canFlushDisplay()) flushPendingDisplayLogs()
+        }
+    }
+
     // --- Search Navigation ---
     val searchMatches = remember(displayLogs.size, filterText, isRegex) {
         if (filterText.isEmpty()) return@remember emptyList<Int>()
@@ -387,6 +479,21 @@ fun LogcatScreen(
             if (isRegex) { try { filterText.toRegex(RegexOption.IGNORE_CASE).containsMatchIn(entry.message) } catch (e: Exception) { false } }
             else entry.message.contains(filterText, ignoreCase = true)
         }
+    }
+
+    // A new search invalidates the previous cursor.
+    LaunchedEffect(filterText, isRegex) { currentSearchMatchIndex = -1 }
+
+    fun moveToSearchMatch(delta: Int) {
+        if (searchMatches.isEmpty()) return
+        val target = if (currentSearchMatchIndex !in searchMatches.indices) {
+            if (delta > 0) 0 else searchMatches.size - 1
+        } else {
+            (currentSearchMatchIndex + delta).mod(searchMatches.size)
+        }
+        currentSearchMatchIndex = target
+        autoScroll = false
+        scope.launch { listState.scrollToItem(searchMatches[target]) }
     }
 
     val isAtBottom by remember { derivedStateOf { val layoutInfo = listState.layoutInfo; val visibleItemsInfo = layoutInfo.visibleItemsInfo; if (visibleItemsInfo.isEmpty()) true else { val lastVisibleItem = visibleItemsInfo.last(); lastVisibleItem.index == layoutInfo.totalItemsCount - 1 && lastVisibleItem.offset + lastVisibleItem.size <= layoutInfo.viewportEndOffset } } }
@@ -411,8 +518,8 @@ fun LogcatScreen(
                     if ((it.isCtrlPressed || it.isMetaPressed) && it.key == Key.F) { scope.launch { delay(50); searchFocusRequester.requestFocus() }; return@onPreviewKeyEvent true }
                     if (it.key == Key.Escape) { filterText = ""; focusManager.clearFocus(); return@onPreviewKeyEvent true }
                     if (!isNotepadMode) {
-                        if (it.key == Key.DirectionDown && searchMatches.isNotEmpty()) { currentSearchMatchIndex = (currentSearchMatchIndex + 1) % searchMatches.size; autoScroll = false; scope.launch { listState.scrollToItem(searchMatches[currentSearchMatchIndex]) }; return@onPreviewKeyEvent true }
-                        if (it.key == Key.DirectionUp && searchMatches.isNotEmpty()) { currentSearchMatchIndex = if (currentSearchMatchIndex <= 0) searchMatches.size - 1 else currentSearchMatchIndex - 1; autoScroll = false; scope.launch { listState.scrollToItem(searchMatches[currentSearchMatchIndex]) }; return@onPreviewKeyEvent true }
+                        if (it.key == Key.DirectionDown && searchMatches.isNotEmpty()) { moveToSearchMatch(1); return@onPreviewKeyEvent true }
+                        if (it.key == Key.DirectionUp && searchMatches.isNotEmpty()) { moveToSearchMatch(-1); return@onPreviewKeyEvent true }
                     }
                 }
                 false
@@ -536,7 +643,7 @@ fun LogcatScreen(
                     LabelTitle("Search")
                     BoxWithConstraints(modifier = Modifier.weight(1f)) {
                         var showDropdown by remember { mutableStateOf(false) }
-                        BasicTextField(value = filterText, onValueChange = { filterText = it }, modifier = Modifier.fillMaxWidth().height(28.dp).background(if (isDark) Color.DarkGray else Color.LightGray, MaterialTheme.shapes.small).padding(horizontal = 8.dp).focusRequester(searchFocusRequester), textStyle = TextStyle(fontSize = 12.sp, color = if (isDark) Color.White else Color.Black), singleLine = true, decorationBox = { inner -> Row(verticalAlignment = Alignment.CenterVertically) { Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { inner() }; if (filterText.isNotEmpty() && !savedSearches.contains(filterText)) IconButton(onClick = { savedSearches = savedSearches + filterText }, Modifier.size(20.dp)) { Icon(Icons.Default.Add, null, Modifier.size(16.dp)) }; IconButton(onClick = { showDropdown = true }, Modifier.size(20.dp)) { Icon(Icons.Default.ArrowDropDown, null, Modifier.size(16.dp)) }; if (searchMatches.isNotEmpty()) { Text("${currentSearchMatchIndex + 1}/${searchMatches.size}", fontSize = 10.sp, color = if (isDark) Color.White else Color.Black, modifier = Modifier.padding(end = 4.dp)); IconButton(onClick = { currentSearchMatchIndex = if (currentSearchMatchIndex <= 0) searchMatches.size - 1 else currentSearchMatchIndex - 1; autoScroll = false; scope.launch { listState.scrollToItem(searchMatches[currentSearchMatchIndex]) } }, Modifier.size(20.dp)) { Icon(Icons.Default.KeyboardArrowUp, null, modifier = Modifier.size(16.dp)) }; IconButton(onClick = { currentSearchMatchIndex = (currentSearchMatchIndex + 1) % searchMatches.size; autoScroll = false; scope.launch { listState.scrollToItem(searchMatches[currentSearchMatchIndex]) } }, Modifier.size(20.dp)) { Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp)) } }; if (filterText.isNotEmpty()) IconButton(onClick = { filterText = "" }, Modifier.size(20.dp)) { Icon(Icons.Default.Clear, null, modifier = Modifier.size(16.dp)) } } })
+                        BasicTextField(value = filterText, onValueChange = { filterText = it }, modifier = Modifier.fillMaxWidth().height(28.dp).background(if (isDark) Color.DarkGray else Color.LightGray, MaterialTheme.shapes.small).padding(horizontal = 8.dp).focusRequester(searchFocusRequester), textStyle = TextStyle(fontSize = 12.sp, color = if (isDark) Color.White else Color.Black), singleLine = true, decorationBox = { inner -> Row(verticalAlignment = Alignment.CenterVertically) { Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) { inner() }; if (filterText.isNotEmpty() && !savedSearches.contains(filterText)) IconButton(onClick = { savedSearches = savedSearches + filterText }, Modifier.size(20.dp)) { Icon(Icons.Default.Add, null, Modifier.size(16.dp)) }; IconButton(onClick = { showDropdown = true }, Modifier.size(20.dp)) { Icon(Icons.Default.ArrowDropDown, null, Modifier.size(16.dp)) }; if (searchMatches.isNotEmpty()) { Text("${(currentSearchMatchIndex + 1).coerceAtMost(searchMatches.size)}/${searchMatches.size}", fontSize = 10.sp, color = if (isDark) Color.White else Color.Black, modifier = Modifier.padding(end = 4.dp)); IconButton(onClick = { moveToSearchMatch(-1) }, Modifier.size(20.dp)) { Icon(Icons.Default.KeyboardArrowUp, null, modifier = Modifier.size(16.dp)) }; IconButton(onClick = { moveToSearchMatch(1) }, Modifier.size(20.dp)) { Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp)) } }; if (filterText.isNotEmpty()) IconButton(onClick = { filterText = "" }, Modifier.size(20.dp)) { Icon(Icons.Default.Clear, null, modifier = Modifier.size(16.dp)) } } })
                         DropdownMenu(expanded = showDropdown, onDismissRequest = { showDropdown = false }, modifier = Modifier.width(maxWidth)) {
                             savedSearches.forEach { s -> DropdownMenuItem(text = { Row(verticalAlignment = Alignment.CenterVertically) { Text(s, Modifier.weight(1f), fontSize = 12.sp); IconButton(onClick = { savedSearches = savedSearches - s }, Modifier.size(24.dp)) { Icon(Icons.Default.Delete, null, tint = Color.Gray, modifier = Modifier.size(14.dp)) } } }, onClick = { filterText = s; showDropdown = false }) }
                         }
@@ -550,20 +657,42 @@ fun LogcatScreen(
 
             // --- Main Area ---
             Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().pointerInput(Unit) {
+                modifier = Modifier.weight(1f).fillMaxWidth()
+                    .focusRequester(listFocusRequester)
+                    .focusable()
+                    .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
-                            lastInteractionTime = java.lang.System.currentTimeMillis()
-                            isMousePressed = event.buttons.isPrimaryPressed
-                            if (event.changes.isNotEmpty()) {
-                                val position = event.changes.first().position
-                                val viewHeight = size.height.toFloat()
-                                if (event.buttons.isPrimaryPressed && !isNotepadMode) {
-                                    if (position.y > viewHeight - 50) scope.launch { listState.scrollBy(150f) }
-                                    else if (position.y < 50 && position.y > 0) scope.launch { listState.scrollBy(-150f) }
-                                }
+                            val primaryPressed = event.buttons.isPrimaryPressed
+                            // Plain hover fires a Move event every few ms. Counting those as
+                            // "user is busy" would hold the log view frozen forever, so only
+                            // real interaction (press, drag, release, wheel) arms the pause.
+                            if (primaryPressed ||
+                                event.type == PointerEventType.Press ||
+                                event.type == PointerEventType.Release ||
+                                event.type == PointerEventType.Scroll
+                            ) {
+                                lastInteractionTime = java.lang.System.currentTimeMillis()
                             }
+                            isMousePressed = primaryPressed
+                            // Drag a selection to the top or bottom edge and the list keeps
+                            // scrolling. Only the target speed is set here - the frame loop does
+                            // the scrolling, so the speed no longer depends on how often the
+                            // mouse happens to report a position.
+                            val dragPosition = event.changes.firstOrNull()?.position
+                            edgeScrollVelocity = if (primaryPressed && !isNotepadMode && dragPosition != null) {
+                                val zone = EDGE_SCROLL_ZONE.toPx()
+                                val viewHeight = size.height.toFloat()
+                                val belowBottom = dragPosition.y - (viewHeight - zone)
+                                val aboveTop = zone - dragPosition.y
+                                when {
+                                    // Past the edge entirely (y outside the box) pins to full speed.
+                                    belowBottom > 0f -> edgeScrollSpeed(belowBottom / zone)
+                                    aboveTop > 0f -> -edgeScrollSpeed(aboveTop / zone)
+                                    else -> 0f
+                                }
+                            } else 0f
                         }
                     }
                 }
@@ -589,7 +718,7 @@ fun LogcatScreen(
                             modifier = Modifier.fillMaxSize().background(if (isDark) Color(0xFF0F0F0F) else Color(0xFFFFFFFF)),
                             contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp)
                         ) {
-                            items(displayLogs) { entry -> 
+                            items(displayLogs, key = { it.id }) { entry -> 
                                 LogEntryRow(entry, showTimestamp, showPid, showTid, showLevel, showTag, showPackage, fontSize, filterText, false, includeMessageText) 
                             }
                         }
@@ -663,13 +792,25 @@ fun LogcatScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        // Pause / Resume
+                        OutlinedButton(
+                            onClick = { isPaused = !isPaused },
+                            modifier = Modifier.height(32.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Icon(if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isPaused) "Resume" else "Pause", fontSize = 11.sp)
+                        }
+
                         // Quick Save
                         Button(
                             onClick = { 
                                 try {
                                     val dir = File(System.getProperty("user.home"), "Documents/Logcat")
                                     if (!dir.exists()) dir.mkdirs()
-                                    val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss").format(Date())
+                                    val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                                     val file = File(dir, "logcat_$timestamp.txt")
                                     file.writeText(buildLogsRawText(displayLogs))
                                     scope.launch {
@@ -716,8 +857,7 @@ fun LogcatScreen(
                         // Clear
                         Button(
                             onClick = { 
-                                allLogs.clear()
-                                displayLogs = emptyList()
+                                resetLogBuffers()
                                 notepadTextValue = TextFieldValue("")
                             },
                             modifier = Modifier.height(32.dp),
@@ -741,10 +881,9 @@ fun LogcatScreen(
         LogHistoryDialog(
             onDismiss = { showHistoryDialog = false },
             onFileSelected = { fileContent: String ->
-                // Trick to show file content in LogDetailDialog:
-                // We create a dummy LogEntry with the file content as message.
-                // Since LogDetailDialog handles List<LogEntry>, we'll pass a single entry.
-                selectedDetailLog = listOf(LogEntry(0, "History File", 0, 0, LogLevel.INFO, "FILE", fileContent, ""))
+                // LogDetailDialog renders a List<LogEntry>, so the whole file is shown as one synthetic entry.
+                showHistoryDialog = false
+                selectedDetailLog = listOf(LogEntry(0, "", 0, 0, LogLevel.INFO, "History File", fileContent, null))
             }
         )
     }
@@ -761,4 +900,18 @@ fun LogcatScreen(
             onDismiss = { selectedDetailLog = null }
         )
     }
+}
+
+/** How far from the top/bottom edge a drag starts pulling the log list along. */
+private val EDGE_SCROLL_ZONE = 48.dp
+private const val EDGE_SCROLL_MIN_SPEED = 200f  // px/s at the inner boundary of the zone
+private const val EDGE_SCROLL_MAX_SPEED = 2500f // px/s at the edge and beyond
+
+/**
+ * Ramps auto-scroll speed by how deep into the edge zone the drag is. Squared so the slow end is
+ * wide enough to place a selection boundary precisely, while the very edge still travels fast.
+ */
+private fun edgeScrollSpeed(depth: Float): Float {
+    val t = depth.coerceIn(0f, 1f)
+    return EDGE_SCROLL_MIN_SPEED + (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MIN_SPEED) * t * t
 }

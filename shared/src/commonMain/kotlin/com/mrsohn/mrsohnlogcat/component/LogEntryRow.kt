@@ -74,7 +74,7 @@ fun LogEntryRow(
             val start = length
             val tag = entry.tag.padEnd(35)
             append("$tag ")
-            addStyle(SpanStyle(color = Color(0xFFF06292)), start, length)
+            addStyle(SpanStyle(color = tagColor(entry.tag, isDark)), start, length)
         }
 
         if (showLevel) {
