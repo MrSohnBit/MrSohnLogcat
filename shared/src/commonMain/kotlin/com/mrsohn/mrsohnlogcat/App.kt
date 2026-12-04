@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
@@ -23,9 +24,13 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isAltPressed
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -35,6 +40,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,6 +49,7 @@ import com.mrsohn.mrsohnlogcat.component.AdbSettingsDialog
 import com.mrsohn.mrsohnlogcat.component.FormatCheckbox
 import com.mrsohn.mrsohnlogcat.component.LabelTitle
 import com.mrsohn.mrsohnlogcat.component.LogEntryRow
+import com.mrsohn.mrsohnlogcat.component.buildLogEntryText
 import com.mrsohn.mrsohnlogcat.component.LogDetailDialog
 import com.mrsohn.mrsohnlogcat.component.LogHistoryDialog
 import com.mrsohn.mrsohnlogcat.component.tagColor
@@ -73,6 +81,15 @@ fun App() {
 
     val repositoryForCheck = remember(adbPath) { getLogRepository(adbPath) }
     LaunchedEffect(adbPath) {
+        // 경로 미설정("adb" 기본값 포함)이거나 저장된 경로가 동작하지 않으면 SDK → 공통 경로 adb 로 자동 설정
+        if (adbPath.isBlank() || adbPath == "adb" || !repositoryForCheck.checkAdb(adbPath)) {
+            val autoPath = findDefaultAdbPath()
+            if (autoPath != null && autoPath != adbPath) {
+                adbPath = autoPath
+                settings.setString("adbPath", autoPath)
+                return@LaunchedEffect // adbPath 변경으로 이 effect 가 다시 실행되어 검사한다
+            }
+        }
         isAdbValid = repositoryForCheck.checkAdb(adbPath)
     }
 
@@ -246,6 +263,91 @@ fun LogcatScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     var currentSearchMatchIndex by remember { mutableStateOf(-1) }
+
+    // --- Alt+drag block (column) selection ---
+    // Ends are held by entry id, not list index: the display list drops its head when it grows
+    // past its cap, which would shift every index under a selection.
+    var blockAnchor by remember { mutableStateOf<BlockPoint?>(null) }
+    var blockFocus by remember { mutableStateOf<BlockPoint?>(null) }
+    // Pointer position while an Alt-drag is in progress, so edge auto-scroll can extend the block.
+    var blockDragPosition by remember { mutableStateOf<Offset?>(null) }
+    // Bumped to drop the SelectionContainer's ordinary selection when a block selection starts.
+    var selectionEpoch by remember { mutableStateOf(0) }
+    val textMeasurer = rememberTextMeasurer(cacheSize = 256)
+    val clipboardManager = LocalClipboardManager.current
+
+    fun clearBlockSelection() { blockAnchor = null; blockFocus = null; blockDragPosition = null }
+
+    fun indexOfLogId(id: Long): Int {
+        // Ids are ascending within a buffer generation, so displayLogs is sorted by id.
+        val i = displayLogs.binarySearch { it.id.compareTo(id) }
+        return if (i >= 0) i else -1
+    }
+
+    /** Maps a position in the log area to the row under it, clamped to the visible rows. */
+    fun blockHitTest(position: Offset): BlockPoint? {
+        val info = listState.layoutInfo
+        val items = info.visibleItemsInfo
+        if (items.isEmpty()) return null
+        // Item offsets start after the top content padding; viewportStartOffset is minus that padding.
+        val shift = -info.viewportStartOffset
+        val item = items.firstOrNull { position.y < it.offset + shift + it.size } ?: items.last()
+        val yInItem = (position.y - (item.offset + shift)).coerceIn(0f, item.size.toFloat())
+        val id = displayLogs.getOrNull(item.index)?.id ?: return null
+        return BlockPoint(id, yInItem, position.x)
+    }
+
+    val blockRect by remember {
+        derivedStateOf {
+            val a = blockAnchor ?: return@derivedStateOf null
+            val f = blockFocus ?: return@derivedStateOf null
+            val ai = indexOfLogId(a.id); val fi = indexOfLogId(f.id)
+            if (ai < 0 || fi < 0) return@derivedStateOf null
+            val (top, bottom) = if (ai < fi || (ai == fi && a.y <= f.y)) (ai to a) to (fi to f) else (fi to f) to (ai to a)
+            BlockRect(top.first, top.second.y, bottom.first, bottom.second.y, minOf(a.x, f.x), maxOf(a.x, f.x))
+        }
+    }
+
+    // Same style the row's Text resolves to, so the measured layout matches what is on screen.
+    val rowTextStyle = LocalTextStyle.current.merge(
+        TextStyle(fontSize = fontSize.sp, fontFamily = FontFamily.Monospace, lineHeight = fontSize.sp)
+    )
+
+    /** Character ranges of [entry] (at [index]) inside [rect], one per visual line it covers. */
+    fun blockRangesOf(index: Int, entry: LogEntry, rect: BlockRect): List<IntRange> {
+        if (index < rect.topIndex || index > rect.bottomIndex) return emptyList()
+        val width = listState.layoutInfo.viewportSize.width
+        if (width <= 0) return emptyList()
+        val layout = textMeasurer.measure(
+            buildLogEntryText(entry, showTimestamp, showPid, showTid, showLevel, showTag, showPackage, isDark),
+            style = rowTextStyle,
+            constraints = Constraints(maxWidth = width)
+        )
+        val spanTop = if (index == rect.topIndex) rect.topY else Float.NEGATIVE_INFINITY
+        val spanBottom = if (index == rect.bottomIndex) rect.bottomY else Float.POSITIVE_INFINITY
+        val ranges = ArrayList<IntRange>(1)
+        for (line in 0 until layout.lineCount) {
+            val lineTop = layout.getLineTop(line); val lineBottom = layout.getLineBottom(line)
+            if (lineTop > spanBottom || lineBottom <= spanTop) continue
+            val mid = (lineTop + lineBottom) / 2f
+            val start = layout.getOffsetForPosition(Offset(rect.left, mid))
+            val end = layout.getOffsetForPosition(Offset(rect.right, mid))
+            if (end > start) ranges += start until end
+        }
+        return ranges
+    }
+
+    /** Text of the block selection: one line per covered visual line, top to bottom. */
+    fun blockSelectionText(rect: BlockRect): String = buildString {
+        for (index in rect.topIndex..rect.bottomIndex) {
+            val entry = displayLogs.getOrNull(index) ?: continue
+            val text = buildLogEntryText(entry, showTimestamp, showPid, showTid, showLevel, showTag, showPackage, isDark).text
+            for (range in blockRangesOf(index, entry, rect)) {
+                if (isNotEmpty()) append('\n')
+                append(text, range.first, range.last + 1)
+            }
+        }
+    }
 
     // Helper for generating text content (reusable for Notepad and Saving)
     fun buildLogsRawText(entries: List<LogEntry>): String = buildString {
@@ -453,6 +555,8 @@ fun LogcatScreen(
                     elapsed.coerceIn(0f, 0.05f) // a stalled frame must not teleport the list
                 }
                 listState.scrollBy(velocity * seconds)
+                // The rows slide under a still pointer, so the block's moving end must follow.
+                blockDragPosition?.let { pos -> blockHitTest(pos)?.let { blockFocus = it } }
             }
         }
     }
@@ -516,6 +620,14 @@ fun LogcatScreen(
                 }
                 if (it.type == KeyEventType.KeyDown) {
                     if ((it.isCtrlPressed || it.isMetaPressed) && it.key == Key.F) { scope.launch { delay(50); searchFocusRequester.requestFocus() }; return@onPreviewKeyEvent true }
+                    if ((it.isCtrlPressed || it.isMetaPressed) && it.key == Key.C) {
+                        val rect = blockRect
+                        if (rect != null && !isNotepadMode) {
+                            clipboardManager.setText(AnnotatedString(blockSelectionText(rect)))
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    if (it.key == Key.Escape && blockAnchor != null) { clearBlockSelection(); return@onPreviewKeyEvent true }
                     if (it.key == Key.Escape) { filterText = ""; focusManager.clearFocus(); return@onPreviewKeyEvent true }
                     if (!isNotepadMode) {
                         if (it.key == Key.DirectionDown && searchMatches.isNotEmpty()) { moveToSearchMatch(1); return@onPreviewKeyEvent true }
@@ -660,6 +772,40 @@ fun LogcatScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth()
                     .focusRequester(listFocusRequester)
                     .focusable()
+                    // Alt(Option)+drag selects a rectangle of text instead of running lines. Runs in
+                    // the Initial pass and consumes the press, which keeps SelectionContainer from
+                    // starting its own selection underneath.
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull() ?: continue
+                                when (event.type) {
+                                    PointerEventType.Press -> if (event.buttons.isPrimaryPressed) {
+                                        if (event.keyboardModifiers.isAltPressed && !isNotepadMode) {
+                                            val point = blockHitTest(change.position)
+                                            blockAnchor = point; blockFocus = point
+                                            blockDragPosition = change.position
+                                            selectionEpoch++
+                                            change.consume()
+                                            runCatching { listFocusRequester.requestFocus() }
+                                        } else if (blockAnchor != null) {
+                                            clearBlockSelection()
+                                        }
+                                    }
+                                    PointerEventType.Move -> if (blockDragPosition != null) {
+                                        blockDragPosition = change.position
+                                        blockHitTest(change.position)?.let { blockFocus = it }
+                                        change.consume()
+                                    }
+                                    PointerEventType.Release -> if (blockDragPosition != null && !event.buttons.isPrimaryPressed) {
+                                        blockDragPosition = null
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        }
+                    }
                     .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
@@ -712,17 +858,19 @@ fun LogcatScreen(
                         )
                     }
                 } else {
-                    SelectionContainer {
+                    key(selectionEpoch) { SelectionContainer {
                         LazyColumn(
                             state = listState, 
                             modifier = Modifier.fillMaxSize().background(if (isDark) Color(0xFF0F0F0F) else Color(0xFFFFFFFF)),
                             contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp)
                         ) {
-                            items(displayLogs, key = { it.id }) { entry -> 
-                                LogEntryRow(entry, showTimestamp, showPid, showTid, showLevel, showTag, showPackage, fontSize, filterText, false, includeMessageText) 
+                            itemsIndexed(displayLogs, key = { _, it -> it.id }) { index, entry ->
+                                val rect = blockRect
+                                val blockRanges = if (rect == null) emptyList() else blockRangesOf(index, entry, rect)
+                                LogEntryRow(entry, showTimestamp, showPid, showTid, showLevel, showTag, showPackage, fontSize, filterText, false, includeMessageText, blockRanges)
                             }
                         }
-                    }
+                    } }
                     if (!autoScroll && displayLogs.isNotEmpty()) { 
                         Button(
                             onClick = { autoScroll = true; scope.launch { listState.scrollToItem(displayLogs.size - 1) } }, 
@@ -915,3 +1063,16 @@ private fun edgeScrollSpeed(depth: Float): Float {
     val t = depth.coerceIn(0f, 1f)
     return EDGE_SCROLL_MIN_SPEED + (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MIN_SPEED) * t * t
 }
+
+/** One end of a block selection: a row (by entry id), a y inside that row, and an x in the log area. */
+private data class BlockPoint(val id: Long, val y: Float, val x: Float)
+
+/** A block selection resolved against the current list: rows top..bottom, x range left..right. */
+private data class BlockRect(
+    val topIndex: Int,
+    val topY: Float,
+    val bottomIndex: Int,
+    val bottomY: Float,
+    val left: Float,
+    val right: Float
+)
