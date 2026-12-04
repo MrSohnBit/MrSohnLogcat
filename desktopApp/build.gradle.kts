@@ -56,7 +56,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "MrSohn Logcat"
-            packageVersion = "1.0.14"
+            packageVersion = "1.0.15"
             vendor = "MrSohn"
             copyright = "Copyright 2024 MrSohn"
             appResourcesRootDir.set(adbResourcesDir)
